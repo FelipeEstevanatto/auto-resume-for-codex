@@ -48,10 +48,11 @@ fn codex_command_for(backend: &crate::wsl::CodexBackend) -> Result<Command> {
 }
 
 pub fn codex_version() -> Result<String> {
-    let out = codex_command()?
-        .arg("--version")
-        .output()
-        .context("run `codex --version`")?;
+    let mut cmd = codex_command()?;
+    cmd.arg("--version");
+    let out = run_with_timeout(cmd, Duration::from_secs(30))
+        .context("run `codex --version`")?
+        .context("`codex --version` timed out")?;
     let mut s = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if s.is_empty() {
         s = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -297,7 +298,7 @@ fn parse_item_id(stdout: &str) -> Option<String> {
 
 /// Run a command, collecting stdout/stderr, and kill it after `timeout`.
 /// Returns `Ok(None)` on timeout.
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<Option<Output>> {
+pub(crate) fn run_with_timeout(mut cmd: Command, timeout: Duration) -> std::io::Result<Option<Output>> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     // Drain both pipes on threads so a chatty child can't block on a full pipe.
@@ -1143,7 +1144,8 @@ fn same_workspace(a: &str, b: &str) -> bool {
         if t.is_empty() { s.to_owned() } else { t.to_owned() }
     };
     let (a, b) = (trim(&normalized_workspace(a)), trim(&normalized_workspace(b)));
-    if cfg!(windows) { a.eq_ignore_ascii_case(&b) } else { a == b }
+    // A Linux path (a WSL project) keeps its case.
+    if cfg!(windows) && !a.starts_with('/') { a.eq_ignore_ascii_case(&b) } else { a == b }
 }
 
 /// The Codex project with `cwd` as one of its roots. New sessions start only in

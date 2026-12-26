@@ -7,10 +7,12 @@ use crate::header::{self, Route};
 use crate::model::{FireKind, NewSession, RecentSessionRun, Schedule, ScheduleState};
 use crate::platform;
 use crate::store::Store;
+use crate::wsl::CodexBackend;
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, OnceLock};
 use uuid::Uuid;
 
 /// Which warm app-server a read uses. Chat detection and the reset-time read run at
@@ -27,34 +29,157 @@ enum Warm {
 /// The server exits when this app does (its stdin closes).
 fn with_read_app_server_for<T>(
     slot: Warm,
-    backend: &crate::wsl::CodexBackend,
+    backend: &CodexBackend,
     mut f: impl FnMut(&mut AppServer) -> Result<T>,
 ) -> Result<T> {
-    static THREADS: OnceLock<Mutex<Option<(crate::wsl::CodexBackend, AppServer)>>> = OnceLock::new();
-    static LIMITS: OnceLock<Mutex<Option<(crate::wsl::CodexBackend, AppServer)>>> = OnceLock::new();
-    let lock = match slot {
+    /// One server per backend, each behind its own lock: two are read side by side.
+    type Servers = Mutex<HashMap<CodexBackend, Arc<Mutex<Option<AppServer>>>>>;
+    static THREADS: OnceLock<Servers> = OnceLock::new();
+    static LIMITS: OnceLock<Servers> = OnceLock::new();
+    let servers = match slot {
         Warm::Threads => &THREADS,
         Warm::Limits => &LIMITS,
     }
-    .get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((cached_backend, app)) = guard.as_mut() {
-        if cached_backend == backend {
-            if let Ok(v) = f(app) {
-                return Ok(v);
-            }
+    .get_or_init(Mutex::default);
+    let server = servers.lock().unwrap_or_else(|e| e.into_inner()).entry(backend.clone()).or_default().clone();
+    let mut guard = server.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(app) = guard.as_mut() {
+        if let Ok(v) = f(app) {
+            return Ok(v);
         }
-        // Broken pipe, crashed server or backend switch: reconnect cleanly once.
+        // Broken pipe or crashed server: reconnect cleanly once.
         *guard = None;
     }
     let mut fresh = AppServer::start_for(backend.clone()).context("start read-only app-server")?;
     let out = f(&mut fresh)?;
-    *guard = Some((backend.clone(), fresh));
+    *guard = Some(fresh);
     Ok(out)
 }
 
-fn with_read_app_server<T>(slot: Warm, f: impl FnMut(&mut AppServer) -> Result<T>) -> Result<T> {
-    with_read_app_server_for(slot, &crate::wsl::active(), f)
+/// Run a read on every backend in use, side by side. Those that fail are skipped; an
+/// error only when all do.
+fn read_all<T: Send>(
+    backends: &[CodexBackend],
+    f: impl Fn(&mut AppServer) -> Result<T> + Sync,
+) -> Result<Vec<(CodexBackend, T)>> {
+    let f = &f;
+    let results: Vec<Result<T>> = std::thread::scope(|s| {
+        let jobs: Vec<_> =
+            backends.iter().map(|b| s.spawn(move || with_read_app_server_for(Warm::Threads, b, f))).collect();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap_or_else(|_| Err(anyhow::anyhow!("reading from Codex panicked"))))
+            .collect()
+    });
+    let mut out = Vec::new();
+    let mut first_error = None;
+    for (backend, result) in backends.iter().zip(results) {
+        match result {
+            Ok(v) => out.push((backend.clone(), v)),
+            Err(e) => {
+                crate::wsl::note_failure(backend);
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) if out.is_empty() => Err(e),
+        _ => Ok(out),
+    }
+}
+
+/// The recent chats of every backend in use, newest first, and who owns each.
+pub struct Chats {
+    pub threads: Vec<codex::ThreadSummary>,
+    /// The backends that answered.
+    pub backends: Vec<CodexBackend>,
+    owners: HashMap<String, CodexBackend>,
+}
+
+impl Chats {
+    pub fn read() -> Result<Self> {
+        Ok(Self::merge(read_all(&crate::wsl::backends_in_use(), |app| app.thread_list(None))?))
+    }
+
+    fn merge(lists: Vec<(CodexBackend, Vec<codex::ThreadSummary>)>) -> Self {
+        let mut chats = Self { threads: Vec::new(), backends: Vec::new(), owners: HashMap::new() };
+        for (backend, list) in lists {
+            for t in list {
+                // Listed twice when a distro shares the Windows store: the first one keeps it.
+                if !chats.owners.contains_key(&t.id) {
+                    chats.owners.insert(t.id.clone(), backend.clone());
+                    chats.threads.push(t);
+                }
+            }
+            chats.backends.push(backend);
+        }
+        if chats.backends.len() > 1 {
+            chats.threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        }
+        chats
+    }
+
+    pub fn owner(&self, id: &str) -> Option<&CodexBackend> {
+        self.owners.get(id)
+    }
+}
+
+/// Which backends listed a chat or project in a folder, so the panel's lookups for that
+/// folder (skills, MCP, models) go to the right Codex.
+static FOLDERS: Mutex<BTreeMap<String, Vec<CodexBackend>>> = Mutex::new(BTreeMap::new());
+
+fn remember_folder(folder: &str, backend: &CodexBackend) {
+    let mut folders = FOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    let owners = folders.entry(folder.to_owned()).or_default();
+    if !owners.contains(backend) {
+        owners.push(backend.clone());
+    }
+}
+
+fn backend_for_folder(folder: Option<&str>) -> CodexBackend {
+    backend_for_folder_or(folder, crate::wsl::active())
+}
+
+/// `active` if it has the folder too, or if no backend is known to have it.
+fn backend_for_folder_or(folder: Option<&str>, active: CodexBackend) -> CodexBackend {
+    let folders = FOLDERS.lock().unwrap_or_else(|e| e.into_inner());
+    match folder.and_then(|f| folders.get(f)) {
+        Some(owners) if !owners.contains(&active) => owners.first().cloned().unwrap_or(active),
+        _ => active,
+    }
+}
+
+/// The backend to schedule a chat through, for the command line (the panel knows it).
+pub fn backend_of_thread(id: &str) -> Result<CodexBackend> {
+    let backends = crate::wsl::backends_in_use();
+    if let [only] = backends.as_slice() {
+        return Ok(only.clone());
+    }
+    let has = |list: &[codex::ThreadSummary]| list.iter().any(|t| t.id == id);
+    let recent = read_all(&backends, |app| Ok(has(&app.thread_list(None)?)))?;
+    let found = match recent.into_iter().find(|(_, has)| *has) {
+        Some(hit) => Some(hit),
+        None => read_all(&backends, |app| Ok(has(&app.thread_list_all(10)?)))?.into_iter().find(|(_, has)| *has),
+    };
+    found.map(|(b, _)| b).with_context(|| unclear_backend("this chat", &backends))
+}
+
+/// The backend to start a new session through, for the command line: the one with a
+/// project in that folder.
+pub fn backend_of_project(cwd: &str) -> Result<CodexBackend> {
+    let backends = crate::wsl::backends_in_use();
+    if let [only] = backends.as_slice() {
+        return Ok(only.clone());
+    }
+    backends
+        .iter()
+        .find(|b| codex::require_project_for(b, &crate::wsl::map_cwd_for_backend(cwd, b)).is_ok())
+        .cloned()
+        .with_context(|| unclear_backend("a project in that folder", &backends))
+}
+
+fn unclear_backend(what: &str, backends: &[CodexBackend]) -> String {
+    let ids: Vec<_> = backends.iter().map(CodexBackend::as_id).collect();
+    format!("no Codex here lists {what}; choose one with --backend ({})", ids.join(", "))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,7 +214,7 @@ pub struct NewSessionContext {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DetectPayload {
-    /// Backend that listed these chats (`native` or `wsl:<distro>`).
+    /// Backend of the open chat (`native` or `wsl:<distro>`), else the one new sessions use.
     pub backend: String,
     /// Which route identified the chat: "title", "header" or "none".
     pub route: String,
@@ -127,7 +252,19 @@ pub struct ResetInfo {
 
 /// Read-only rate-limit call for the panel's timing chip.
 pub fn reset_info() -> Result<ResetInfo> {
-    let l = with_read_app_server(Warm::Limits, |app| app.limits())?;
+    let active = crate::wsl::active();
+    let read = |b: &CodexBackend| with_read_app_server_for(Warm::Limits, b, |app| app.limits());
+    let l = match read(&active) {
+        Ok(l) => l,
+        // Before a chat is known this is a guess: the Windows CLI may be installed but
+        // signed out, with Codex used only in WSL.
+        Err(e) if crate::wsl::configured().is_none() => crate::wsl::available_backends()
+            .iter()
+            .filter(|b| **b != active)
+            .find_map(|b| read(b).ok())
+            .ok_or(e)?,
+        Err(e) => return Err(e),
+    };
     Ok(ResetInfo {
         reset_at: l.gate_at(crate::scheduler::RESET_MARGIN_MIN),
         limited: !l.can_fire(),
@@ -137,7 +274,7 @@ pub fn reset_info() -> Result<ResetInfo> {
 fn option(
     t: &crate::codex::ThreadSummary,
     schedules: &std::collections::HashMap<String, Option<DateTime<Utc>>>,
-    backend: &crate::wsl::CodexBackend,
+    backend: &CodexBackend,
 ) -> ThreadOption {
     ThreadOption {
         id: t.id.clone(),
@@ -161,101 +298,59 @@ fn option(
 pub fn detect_active() -> Result<DetectPayload> {
     let (profile, profile_error) = header::load_profile(None);
     let p = platform::current();
-    let query = profile.query();
 
-    // The window-title / UIA read is host-side and independent of which Codex CLI
-    // owns the chat, so it runs once while all candidate backends are queried.
-    let ui_job = (!p.title_names_chat()).then(|| std::thread::spawn(move || p.focused_window_ui(&query)));
-    let backends = match crate::wsl::configured() {
-        Some(backend) => vec![backend],
-        None => crate::wsl::available_backends(),
+    let (chats, prefetched_ui) = if !p.title_names_chat() {
+        let query = profile.query();
+        std::thread::scope(|s| {
+            let ui_job = s.spawn(|| p.focused_window_ui(&query));
+            let chats = Chats::read();
+            (chats, Some(ui_job.join().unwrap_or_else(|_| {
+                platform::UiProbe::Unavailable("UI header reader panicked".into())
+            })))
+        })
+    } else {
+        (Chats::read(), None)
     };
-    let mut lists = Vec::new();
-    let mut first_error = None;
-    for backend in &backends {
-        match with_read_app_server_for(Warm::Threads, backend, |app| app.thread_list(None)) {
-            Ok(threads) => lists.push((backend.clone(), threads)),
-            Err(e) => {
-                if first_error.is_none() {
-                    first_error = Some(e);
-                }
-            }
+    let chats = chats?;
+    let threads = &chats.threads;
+    for t in threads {
+        if let (Some(cwd), Some(backend)) = (&t.cwd, chats.owner(&t.id)) {
+            remember_folder(cwd, backend);
         }
     }
-    let prefetched_ui = ui_job.map(|job| {
-        job.join().unwrap_or_else(|_| platform::UiProbe::Unavailable("UI header reader panicked".into()))
-    });
-    if lists.is_empty() {
-        return Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no Codex backend available")));
-    }
-
     let schedules = Store::open()
         .and_then(|s| s.scheduled_threads())
         .unwrap_or_default();
-
-    // Prefer the backend that actually resolves the open chat; otherwise show the
-    // first backend that returned chats so the user can pick one from the panel.
-    let mut chosen: Option<(crate::wsl::CodexBackend, Vec<codex::ThreadSummary>, header::Detection)> = None;
-    for (backend, threads) in &lists {
-        let d = match prefetched_ui.as_ref() {
-            Some(ui) => header::route(
-                &profile,
-                false,
-                || platform::TitleProbe::Unavailable(String::new()),
-                |_| ui.clone(),
-                threads,
-                &schedules,
-            ),
-            None => header::detect(p, &profile, threads, &schedules),
-        };
-        let resolved = d
-            .result
-            .as_ref()
-            .and_then(|m| m.resolved.as_ref())
-            .is_some_and(|r| threads.iter().any(|t| t.id == r.id));
-        if resolved {
-            chosen = Some((backend.clone(), threads.clone(), d));
-            break;
-        }
-        if chosen.is_none() && !threads.is_empty() {
-            chosen = Some((backend.clone(), threads.clone(), d));
-        }
-    }
-    let (backend, threads, mut d) = match chosen {
-        Some(c) => c,
-        None => {
-            let (backend, threads) = lists.remove(0);
-            let d = match prefetched_ui.as_ref() {
-                Some(ui) => header::route(
-                    &profile,
-                    false,
-                    || platform::TitleProbe::Unavailable(String::new()),
-                    |_| ui.clone(),
-                    &threads,
-                    &schedules,
-                ),
-                None => header::detect(p, &profile, &threads, &schedules),
-            };
-            (backend, threads, d)
-        }
-    };
-    crate::wsl::set_active(backend.clone());
-
-    let mut all: Vec<ThreadOption> = threads.iter().map(|t| option(t, &schedules, &backend)).collect();
+    let owner = |id: &str| chats.owner(id).cloned().unwrap_or(CodexBackend::Native);
+    let mut all: Vec<ThreadOption> = threads.iter().map(|t| option(t, &schedules, &owner(&t.id))).collect();
     all.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
 
+    let mut d = match prefetched_ui {
+        Some(ui) => header::route(
+            &profile,
+            false,
+            || platform::TitleProbe::Unavailable(String::new()),
+            |_| ui,
+            threads,
+            &schedules,
+        ),
+        None => header::detect(p, &profile, threads, &schedules),
+    };
     if d.screen == header::ScreenKind::NewSession
         && !d.unmatched_header.is_empty()
-        && !with_read_app_server_for(Warm::Threads, &backend, |app| app.thread_list_all(10))
-            .map(|all| header::still_new_session(&d, &all, &schedules))
-            .unwrap_or(false)
+        && !read_all(&chats.backends, |app| app.thread_list_all(10))
+            .is_ok_and(|lists| {
+                // Every backend must have answered: the header may name any one's chat.
+                let complete = lists.len() == chats.backends.len();
+                complete && header::still_new_session(&d, &Chats::merge(lists).threads, &schedules)
+            })
     {
         // The header names a chat older than the recent list (or the check failed):
         // not the New Session screen. Panel stays as it was before this inference.
         d.screen = header::ScreenKind::Other;
         d.composer_controls.clear();
     }
-    let find = |id: &str| threads.iter().find(|t| t.id == id).map(|t| option(t, &schedules, &backend));
+    let find = |id: &str| threads.iter().find(|t| t.id == id).map(|t| option(t, &schedules, &owner(&t.id)));
     let m = d.result.as_ref();
     let resolved = m.and_then(|m| m.resolved.as_ref()).and_then(|r| find(&r.id));
     // Explain only when nothing was found at all (New Session is a valid screen, not an error).
@@ -267,12 +362,27 @@ pub fn detect_active() -> Result<DetectPayload> {
     } else {
         None
     };
-    let new_session_context = if d.screen == header::ScreenKind::NewSession {
-        let vocabulary = codex::new_session_vocabulary_for(&backend).unwrap_or_default();
-        Some(extract_new_session_context(&d.composer_controls, &vocabulary, &threads))
-    } else {
-        None
-    };
+    // The open chat's backend; on the New Session screen, the one that has its project.
+    let mut backend = resolved.as_ref().map(|t| owner(&t.id));
+    let new_session_context = (d.screen == header::ScreenKind::NewSession).then(|| {
+        let mut first = None;
+        for b in &chats.backends {
+            let vocabulary = codex::new_session_vocabulary_for(b).unwrap_or_default();
+            let own: Vec<_> = threads.iter().filter(|t| chats.owner(&t.id) == Some(b)).cloned().collect();
+            let context = extract_new_session_context(&d.composer_controls, &vocabulary, &own);
+            if context.cwd.is_some() || !context.cwd_choices.is_empty() {
+                backend = Some(b.clone());
+                return context;
+            }
+            first.get_or_insert(context);
+        }
+        first.unwrap_or_default()
+    });
+    let backend = backend.unwrap_or_else(|| {
+        let active = crate::wsl::active();
+        if chats.backends.contains(&active) { active } else { chats.backends[0].clone() }
+    });
+    crate::wsl::set_active(backend.clone());
     Ok(DetectPayload {
         backend: backend.as_id(),
         route: match d.route {
@@ -460,16 +570,20 @@ pub struct AttachmentView {
     pub bytes: usize,
 }
 
-fn attachment_view(position: usize, a: &crate::attach::Attachment) -> AttachmentView {
+fn attachment_view(position: usize, a: &crate::attach::Attachment, backend: &CodexBackend) -> AttachmentView {
     use crate::attach::Attachment;
+    let path = a.as_file().map(|(_, path)| crate::wsl::display_path(path, backend));
+    // Looking inside a distro would start it, and lists are refreshed often: only files
+    // on this computer's own drives are checked.
+    let inside_distro = path.as_deref().is_some_and(|p| backend.is_wsl() && p.starts_with(r"\\"));
+    let missing = !inside_distro && path.as_deref().is_some_and(|p| !std::path::Path::new(p).exists());
     AttachmentView {
         position,
         kind: a.kind().to_string(),
         name: a.name().to_string(),
-        path: a.as_file().map(|(_, path)| path.to_string()),
+        path,
         mcp: a.as_mcp().cloned(),
-        missing: matches!(a, Attachment::File { path, .. } if !std::path::Path::new(path).exists())
-            || a.is_unknown(),
+        missing: missing || a.is_unknown(),
         bytes: match a {
             Attachment::Image { data, .. } => data.len(),
             _ => 0,
@@ -508,7 +622,7 @@ fn view(s: &Schedule, attachments: &[crate::attach::Attachment]) -> ScheduleView
         keep_awake: s.keep_awake,
         created_at: s.created_at,
         last_error: s.last_error.clone(),
-        attachments: attachments.iter().enumerate().map(|(i, a)| attachment_view(i, a)).collect(),
+        attachments: attachments.iter().enumerate().map(|(i, a)| attachment_view(i, a, &s.backend)).collect(),
     }
 }
 
@@ -530,7 +644,7 @@ pub struct NewSchedule {
     /// Backend that owns the chosen thread; omitted by older clients (then the
     /// currently detected backend is used).
     #[serde(default)]
-    pub backend: Option<crate::wsl::CodexBackend>,
+    pub backend: Option<CodexBackend>,
 }
 
 /// An attachment as the panel sends it when saving a schedule.
@@ -550,7 +664,7 @@ pub enum AttachmentInput {
 /// Turn the panel's attachment list into stored attachments. `current` is the
 /// schedule's present list (empty when creating), which `keep` refers to.
 fn resolve_attachments(
-    backend: &crate::wsl::CodexBackend,
+    backend: &CodexBackend,
     current: &[crate::attach::Attachment],
     inputs: &[AttachmentInput],
 ) -> Result<Vec<crate::attach::Attachment>> {
@@ -583,7 +697,7 @@ fn resolve_attachments(
 /// The message as it will be sent must fit `codex queue` when it goes that way
 /// (no images); with images it goes through the app-server, and Codex must offer that.
 fn check_sendable(
-    backend: &crate::wsl::CodexBackend,
+    backend: &CodexBackend,
     thread_id: &str,
     message: &str,
     attachments: &[crate::attach::Attachment],
@@ -613,6 +727,9 @@ pub struct UpdateSchedule {
     /// they can't be dropped by a client that doesn't know about them.
     #[serde(default)]
     pub attachments: Option<Vec<AttachmentInput>>,
+    /// Backend that owns the chosen chat, when the edit moves the prompt to another one.
+    #[serde(default)]
+    pub backend: Option<CodexBackend>,
 }
 
 #[derive(Debug, Serialize)]
@@ -650,15 +767,15 @@ pub fn projectless_root() -> Option<std::path::PathBuf> {
     projectless_root_for(&crate::wsl::active())
 }
 
-fn projectless_root_for(backend: &crate::wsl::CodexBackend) -> Option<std::path::PathBuf> {
+fn projectless_root_for(backend: &CodexBackend) -> Option<std::path::PathBuf> {
     if let Some(dir) = Store::open().ok().and_then(|s| s.projectless_root()) {
         return Some(crate::wsl::map_cwd_for_backend(&dir, backend).into());
     }
     match backend {
-        crate::wsl::CodexBackend::Wsl(_) => {
+        CodexBackend::Wsl(_) => {
             crate::wsl::home_dir(backend).map(|h| format!("{}/Documents/Codex", h.trim_end_matches('/')).into())
         }
-        crate::wsl::CodexBackend::Native => {
+        CodexBackend::Native => {
             platform::current().home_dir().map(|h| h.join("Documents").join("Codex"))
         }
     }
@@ -667,7 +784,7 @@ fn projectless_root_for(backend: &crate::wsl::CodexBackend) -> Option<std::path:
 fn normalize_new_session(
     raw: &NewSession,
     check_directives: bool,
-    backend: &crate::wsl::CodexBackend,
+    backend: &CodexBackend,
 ) -> Result<NewSession> {
     if raw.no_project {
         let root = projectless_root_for(backend).context("no home folder for sessions with no project")?;
@@ -751,15 +868,16 @@ pub struct SkillOption {
 /// `skills/list`). `reload`: re-scan from disk, so a skill installed while the app runs
 /// shows up. auto-resume never opens a skill's file.
 pub fn list_skills(cwd: Option<String>, reload: bool) -> Result<Vec<SkillOption>> {
-    let skills = with_read_app_server(Warm::Threads, |app| app.skills_list(cwd.as_deref(), reload))?;
-    let home = platform::current().home_dir();
-    Ok(skill_options(skills, cwd.as_deref(), home.as_deref()))
+    let backend = backend_for_folder(cwd.as_deref());
+    let skills = with_read_app_server_for(Warm::Threads, &backend, |app| app.skills_list(cwd.as_deref(), reload))?;
+    let home = crate::wsl::home_dir(&backend);
+    Ok(skill_options(skills, cwd.as_deref(), home.as_deref().map(std::path::Path::new)))
 }
 
 /// Configured MCP servers, tools, and resources for a chat's folder (stable,
 /// read-only `mcpServerStatus/list`).
 pub fn list_mcp(cwd: Option<String>) -> Result<Vec<codex::McpServer>> {
-    let backend = crate::wsl::active();
+    let backend = backend_for_folder(cwd.as_deref());
     // Codex reads project MCP config from the folder it starts in; without the chat's
     // folder it would list auto-resume's own instead.
     if let Some(dir) = cwd.as_deref().filter(|d| !d.trim().is_empty()) {
@@ -770,9 +888,81 @@ pub fn list_mcp(cwd: Option<String>) -> Result<Vec<codex::McpServer>> {
     codex::list_mcp_for(&backend, cwd.as_deref())
 }
 
-/// Registered Codex Desktop projects (`project/list`).
-pub fn list_projects() -> Result<Vec<codex::Project>> {
-    codex::list_projects_for(&crate::wsl::active())
+/// A Codex project and the backend that has it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ProjectOption {
+    #[serde(flatten)]
+    pub project: codex::Project,
+    pub backend: String,
+}
+
+/// Registered Codex Desktop projects (`project/list`) of every backend in use.
+pub fn list_projects() -> Result<Vec<ProjectOption>> {
+    let backends = crate::wsl::backends_in_use();
+    let lists: Vec<Result<Vec<codex::Project>>> = std::thread::scope(|s| {
+        let jobs: Vec<_> = backends.iter().map(|b| s.spawn(move || codex::list_projects_for(b))).collect();
+        jobs.into_iter()
+            .map(|j| j.join().unwrap_or_else(|_| Err(anyhow::anyhow!("reading projects panicked"))))
+            .collect()
+    });
+    let mut out = Vec::new();
+    let mut first_error = None;
+    let mut answered = Vec::new();
+    for (backend, list) in backends.iter().zip(lists) {
+        match list {
+            Ok(projects) => {
+                answered.push(backend.clone());
+                out.extend(projects.into_iter().map(|p| (p, backend.clone())));
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if let (Some(e), true) = (first_error, answered.is_empty()) {
+        return Err(e);
+    }
+    let waiting = Store::open().and_then(|s| s.active()).unwrap_or_default();
+    out.extend(projects_of_schedules(&waiting, &answered));
+    Ok(out
+        .into_iter()
+        .map(|(project, backend)| {
+            for root in &project.roots {
+                remember_folder(&root.path, &backend);
+            }
+            ProjectOption { project, backend: backend.as_id() }
+        })
+        .collect())
+}
+
+/// Projects of waiting new sessions whose Codex wasn't asked (a stopped distro), so those
+/// can still be edited. Saving checks the project with that Codex.
+fn projects_of_schedules(schedules: &[Schedule], answered: &[CodexBackend]) -> Vec<(codex::Project, CodexBackend)> {
+    let mut out: Vec<(codex::Project, CodexBackend)> = Vec::new();
+    for s in schedules.iter().filter(|s| !answered.contains(&s.backend)) {
+        let Some((ns, id)) = s.new_session.as_ref().and_then(|ns| Some((ns, ns.project_id.clone()?))) else { continue };
+        if !out.iter().any(|(p, b)| p.id == id && *b == s.backend) {
+            let name = ns.project_name.clone().unwrap_or_default();
+            let roots = vec![codex::ProjectRoot { path: ns.cwd.clone() }];
+            out.push((codex::Project { id, name, roots }, s.backend.clone()));
+        }
+    }
+    out
+}
+
+/// Check a folder chosen for sessions with no project, as the Codex in use would see it.
+pub fn check_projectless_root(folder: &str) -> Result<()> {
+    let backend = crate::wsl::active();
+    codex::validate_projectless_root_for(&backend, &crate::wsl::map_cwd_for_backend(folder, &backend))
+}
+
+/// Where a folder picker should start: the current folder as this computer spells it.
+/// One inside a distro is not offered, as looking there would start the distro.
+pub fn projectless_picker_start() -> Option<std::path::PathBuf> {
+    let folder = projectless_root()?;
+    let shown = crate::wsl::display_path(&folder.to_string_lossy(), &crate::wsl::active());
+    let dir = std::path::PathBuf::from(&shown);
+    (!shown.starts_with(r"\\") && dir.is_dir()).then_some(dir)
 }
 
 /// Visible Codex models plus the user's current effective defaults from `config/read`.
@@ -786,7 +976,7 @@ pub struct ModelCatalog {
 /// Visible Codex models and the current default model / reasoning effort for `cwd`
 /// (stable `model/list` + `config/read`).
 pub fn list_models(cwd: Option<String>) -> Result<ModelCatalog> {
-    with_read_app_server(Warm::Threads, |app| {
+    with_read_app_server_for(Warm::Threads, &backend_for_folder(cwd.as_deref()), |app| {
         let models = app.models()?;
         let (cfg_model, cfg_effort) = app
             .config_model_defaults(cwd.as_deref())
@@ -876,12 +1066,45 @@ pub fn list_schedules() -> Result<Vec<ScheduleView>> {
     Ok(out)
 }
 
+/// The schedule's attachments, with the files the edit keeps spelled for `new`. Removed
+/// ones are left alone: `new` need not reach them.
+fn respell_kept(
+    mut current: Vec<crate::attach::Attachment>,
+    inputs: &[AttachmentInput],
+    old: &CodexBackend,
+    new: &CodexBackend,
+) -> Result<Vec<crate::attach::Attachment>> {
+    if old == new {
+        return Ok(current);
+    }
+    for (i, a) in current.iter_mut().enumerate() {
+        let kept = inputs.iter().any(|k| matches!(k, AttachmentInput::Keep { position } if *position == i));
+        if let (true, crate::attach::Attachment::File { path, .. }) = (kept, a) {
+            *path = crate::wsl::prompt_path(&crate::wsl::display_path(path, old), new)
+                .with_context(|| format!("{path} can't be reached from {}", new.label()))?;
+        }
+    }
+    Ok(current)
+}
+
+/// The backend an edit moves a schedule to: None while its chat or folder is unchanged.
+fn edited_backend(req: &UpdateSchedule, existing: Option<&Schedule>) -> Option<CodexBackend> {
+    match (&req.new_session, existing) {
+        (Some(new), Some(old)) => {
+            let same = old.new_session.as_ref().is_some_and(|o| new.no_project || o.cwd == new.cwd.trim());
+            (!same).then(|| backend_for_folder(Some(new.cwd.trim())))
+        }
+        (None, Some(old)) if old.thread_id == req.thread_id => None,
+        _ => req.backend.clone(),
+    }
+}
+
 pub fn update_schedule(req: &UpdateSchedule) -> Result<ScheduleView> {
     Uuid::parse_str(&req.id).map_err(|_| anyhow::anyhow!("schedule must be a UUID"))?;
     let store = Store::open()?;
     let existing = store.list()?.into_iter().find(|s| s.id == req.id);
-    let backend = existing.as_ref().map(|s| s.backend.clone()).unwrap_or_else(crate::wsl::active);
-    crate::wsl::set_active(backend.clone());
+    let old_backend = existing.as_ref().map(|s| s.backend.clone()).unwrap_or_else(crate::wsl::active);
+    let backend = edited_backend(req, existing.as_ref()).unwrap_or_else(|| old_backend.clone());
     let (kind, fire_at) = parse_timing(&req.timing, req.at.as_deref())?;
     let (thread_id, new_session) = match &req.new_session {
         Some(ns) => {
@@ -895,7 +1118,10 @@ pub fn update_schedule(req: &UpdateSchedule) -> Result<ScheduleView> {
     };
     let current = store.attachments(&req.id)?;
     let next = match &req.attachments {
-        Some(inputs) => resolve_attachments(&backend, &current, inputs)?,
+        Some(inputs) => {
+            let current = respell_kept(current, inputs, &old_backend, &backend)?;
+            resolve_attachments(&backend, &current, inputs)?
+        }
         None if current.is_empty() => Vec::new(),
         None => bail!(
             "this schedule has attachments and this client can't keep them; update auto-resume, or cancel and recreate it"
@@ -951,7 +1177,8 @@ pub struct AttachmentPreview {
 
 pub fn inspect_attachment(path: &str) -> Result<AttachmentPreview> {
     use crate::attach::{self, Attachment};
-    let backend = crate::wsl::active();
+    // A path on this computer: saving spells it for the chat's Codex.
+    let backend = CodexBackend::Native;
     let p = std::path::Path::new(path);
     let bytes = std::fs::metadata(p).with_context(|| format!("file not found: {path}"))?.len();
     let as_image = attach::image_for(&backend, p).ok();
@@ -996,8 +1223,11 @@ pub fn cancel_schedule(id: &str) -> Result<()> {
 }
 
 pub fn create_schedule(req: &NewSchedule) -> Result<CreatedSchedule> {
-    let backend = req.backend.clone().unwrap_or_else(crate::wsl::active);
-    crate::wsl::set_active(backend.clone());
+    let mut backend = req.backend.clone().unwrap_or_else(crate::wsl::active);
+    if let Some(ns) = req.new_session.as_ref().filter(|ns| !ns.no_project) {
+        // The project decides, not the chat that happens to be open.
+        backend = backend_for_folder_or(Some(ns.cwd.trim()), backend);
+    }
     let (kind, fire_at) = parse_timing(&req.timing, req.at.as_deref())?;
     let (thread_id, new_session) = match &req.new_session {
         Some(ns) => {
@@ -1068,7 +1298,7 @@ mod tests {
             let thread = codex::ThreadSummary::from_list_entry(&serde_json::json!({
                 "id": "chat", "name": null, "preview": preview
             })).unwrap();
-            assert_eq!(option(&thread, &Default::default(), &crate::wsl::CodexBackend::Native).name, expected);
+            assert_eq!(option(&thread, &Default::default(), &CodexBackend::Native).name, expected);
         }
     }
 
@@ -1102,7 +1332,7 @@ mod attachment_protocol_tests {
             Attachment::Image { name: "old.png".into(), mime: "image/png".into(), data: PNG.to_vec() },
             Attachment::Image { name: "sent.png".into(), mime: "image/png".into(), data: vec![] },
         ];
-        let native = crate::wsl::CodexBackend::Native;
+        let native = CodexBackend::Native;
         let got = resolve_attachments(
             &native,
             &current,
@@ -1130,7 +1360,7 @@ mod attachment_protocol_tests {
     fn repeated_mcp_references_are_added_once() {
         let r = crate::attach::McpReference { server: "docs".into(), tool: Some("search".into()), resource: None };
         let current = vec![Attachment::Mcp(r.clone())];
-        let native = crate::wsl::CodexBackend::Native;
+        let native = CodexBackend::Native;
         let got = resolve_attachments(
             &native,
             &current,
@@ -1175,11 +1405,11 @@ mod attachment_protocol_tests {
 
     #[test]
     fn views_number_attachments_and_flag_missing_files() {
-        let v = attachment_view(3, &Attachment::File { name: "a".into(), path: "/no/such/file".into() });
+        let v = attachment_view(3, &Attachment::File { name: "a".into(), path: "/no/such/file".into() }, &CodexBackend::Native);
         assert_eq!((v.position, v.kind.as_str(), v.missing), (3, "file", true));
-        let v = attachment_view(0, &Attachment::Image { name: "i".into(), mime: "image/png".into(), data: vec![1, 2] });
+        let v = attachment_view(0, &Attachment::Image { name: "i".into(), mime: "image/png".into(), data: vec![1, 2] }, &CodexBackend::Native);
         assert_eq!((v.kind.as_str(), v.bytes, v.path.is_none()), ("image", 2, true));
-        let v = attachment_view(1, &Attachment::Unknown { kind: "mcp".into(), name: "docs".into() });
+        let v = attachment_view(1, &Attachment::Unknown { kind: "mcp".into(), name: "docs".into() }, &CodexBackend::Native);
         assert_eq!((v.kind.as_str(), v.missing, v.mcp.is_none()), ("mcp", true, true));
     }
 }
@@ -1329,5 +1559,96 @@ mod new_session_context_tests {
         assert_eq!(ctx.cwd.as_deref(), Some("/work/PhysicsNotes"));
         assert_eq!(ctx.mode, None);
         assert_eq!(ctx.sandbox, None);
+    }
+
+    fn chat(id: &str, updated_at: i64) -> codex::ThreadSummary {
+        codex::ThreadSummary::from_list_entry(&serde_json::json!({
+            "id": id, "name": id, "updatedAt": updated_at, "cwd": "/home/a/app"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn chats_of_two_backends_make_one_list_that_knows_the_owners() {
+        let wsl = CodexBackend::Wsl("Ubuntu".into());
+        let chats = Chats::merge(vec![
+            (CodexBackend::Native, vec![chat("win", 5), chat("both", 1)]),
+            (wsl.clone(), vec![chat("linux", 9), chat("both", 1)]),
+        ]);
+        let ids: Vec<_> = chats.threads.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["linux", "win", "both"]);
+        assert_eq!(chats.owner("linux"), Some(&wsl));
+        assert_eq!(chats.owner("both"), Some(&CodexBackend::Native));
+        assert_eq!(chats.owner("other"), None);
+    }
+
+    #[test]
+    fn a_wsl_file_is_shown_with_its_windows_path() {
+        use crate::attach::Attachment;
+        let wsl = CodexBackend::Wsl("Ubuntu".into());
+        let v = attachment_view(0, &Attachment::File { name: "a".into(), path: "/home/a/x.txt".into() }, &wsl);
+        assert_eq!(v.path.as_deref(), Some(r"\\wsl$\Ubuntu\home\a\x.txt"));
+        assert!(!v.missing, "never looked up: that would start the distro");
+        let v = attachment_view(0, &Attachment::File { name: "a".into(), path: "/mnt/c/no/x.txt".into() }, &wsl);
+        assert_eq!(v.path.as_deref(), Some(r"C:\no\x.txt"));
+        assert!(v.missing);
+    }
+
+    #[test]
+    fn an_edit_that_changes_codex_respells_only_the_files_it_keeps() {
+        use crate::attach::Attachment;
+        let wsl = CodexBackend::Wsl("Ubuntu".into());
+        let file = |path: &str| Attachment::File { name: "f".into(), path: path.into() };
+        let current = vec![file("/home/a/only-here.txt"), file("/mnt/c/work/a.txt")];
+        let keep = |position| AttachmentInput::Keep { position };
+        let debian = CodexBackend::Wsl("Debian".into());
+        let out = respell_kept(current.clone(), &[keep(1)], &wsl, &CodexBackend::Native).unwrap();
+        assert_eq!(out[1].as_file().unwrap().1, r"C:\work\a.txt");
+        // The removed one can't be reached from Debian, which doesn't matter.
+        assert!(respell_kept(current.clone(), &[keep(1)], &wsl, &debian).is_ok());
+        assert!(respell_kept(current, &[keep(0)], &wsl, &debian).is_err());
+    }
+
+    #[test]
+    fn a_waiting_session_of_an_unasked_backend_keeps_its_project() {
+        let wsl = CodexBackend::Wsl("Ubuntu".into());
+        let now = Utc::now();
+        let s = Schedule {
+            id: "s".into(),
+            backend: wsl.clone(),
+            thread_id: String::new(),
+            new_session: Some(NewSession {
+                cwd: "/home/a/app".into(),
+                project_id: Some("p1".into()),
+                project_name: Some("app".into()),
+                ..NewSession::default()
+            }),
+            message: "m".into(),
+            fire_kind: FireKind::AfterReset,
+            fire_at: None,
+            stagger_at: None,
+            state: ScheduleState::Pending,
+            attempts: 0,
+            last_error: None,
+            queue_item_id: None,
+            wake_at: None,
+            wake_registered: false,
+            keep_awake: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let list = [s.clone(), s];
+        let got = projects_of_schedules(&list, &[CodexBackend::Native]);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].0.roots[0].path.as_str(), &got[0].1), ("/home/a/app", &wsl));
+        assert!(projects_of_schedules(&list, &[wsl]).is_empty(), "asked: its own answer counts");
+    }
+
+    #[test]
+    fn a_new_session_goes_to_the_codex_that_has_its_folder() {
+        let wsl = CodexBackend::Wsl("Ubuntu".into());
+        remember_folder("/home/t/only-in-wsl", &wsl);
+        assert_eq!(backend_for_folder_or(Some("/home/t/only-in-wsl"), CodexBackend::Native), wsl);
+        assert_eq!(backend_for_folder_or(Some("/unknown"), CodexBackend::Native), CodexBackend::Native);
     }
 }

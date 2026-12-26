@@ -108,7 +108,7 @@ function render() {
     lang.dataset.sig = sig;
   }
   if (lang.value !== state.locale) lang.value = state.locale;
-  // WSL2 chats need the Linux Codex CLI: expose the backend choice when more than
+  // Chats in WSL belong to the distro's own Codex: offer the choice when more than
   // one CLI is available (or the user pinned one).
   const backends = state.backends || [];
   const backendRow = $("backend-row");

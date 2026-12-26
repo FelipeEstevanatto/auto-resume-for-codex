@@ -2,8 +2,10 @@ use crate::codex::{self, AppServer, QueueError};
 use crate::model::{Run, Schedule, ScheduleState};
 use crate::platform::{self, KeepAwake};
 use crate::store::Store;
+use crate::wsl::CodexBackend;
 use anyhow::Result;
 use chrono::Utc;
+use std::collections::HashMap;
 
 /// Minutes after a usage reset before an after-reset schedule fires.
 pub const RESET_MARGIN_MIN: i64 = 2;
@@ -29,6 +31,10 @@ const RECOVERY_GRACE_SECS: i64 = 2 * HEARTBEAT_SECS;
 const KEEP_AWAKE_WAIT_GRACE_SECS: i64 = 600;
 /// Keep-awake grace after queueing, until Codex has picked the item up.
 const KEEP_AWAKE_QUEUED_GRACE_SECS: i64 = 300;
+
+/// One tick's limit readings. A failure is kept too, so a Codex that doesn't answer
+/// holds up a tick once, not once per schedule.
+type LimitsByBackend = HashMap<CodexBackend, std::result::Result<crate::gate::RateLimits, String>>;
 
 pub struct Scheduler {
     store: Store,
@@ -110,11 +116,11 @@ impl Scheduler {
         let now = Utc::now();
         // One limits reading per tick for gate times and the pre-filter. The
         // check right before each after-reset insertion still reads fresh.
-        let mut snapshot: Option<crate::gate::RateLimits> = None;
+        let mut snapshot = LimitsByBackend::new();
         let mut due = Vec::new();
         for mut schedule in self.store.active()? {
             if schedule.fire_at.is_none() {
-                match self.limits_snapshot(&mut snapshot) {
+                match self.limits_snapshot(&mut snapshot, &schedule.backend) {
                     Ok(limits) => {
                         let Some(gate) = self.pin_gate(&mut schedule, &limits)? else {
                             continue;
@@ -148,7 +154,7 @@ impl Scheduler {
         let mut ready = Vec::new();
         for mut schedule in due {
             if schedule.fire_kind.requires_gate() {
-                match self.limits_snapshot(&mut snapshot) {
+                match self.limits_snapshot(&mut snapshot, &schedule.backend) {
                     Ok(limits) if !limits.can_fire() => {
                         let Some(gate) = self.pin_gate(&mut schedule, &limits)? else {
                             continue;
@@ -211,7 +217,7 @@ impl Scheduler {
                 }
             }
             if schedule.fire_kind.requires_gate() {
-                match self.read_limits() {
+                match self.read_limits(&schedule.backend) {
                     Ok(limits) if !limits.can_fire() => {
                         let Some(gate) = self.pin_gate(&mut schedule, &limits)? else {
                             continue;
@@ -422,21 +428,22 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Read the limits at most once per tick (cached in `snapshot`).
+    /// Read each Codex's limits at most once per tick (cached in `snapshot`): a WSL one
+    /// has its own sign-in, and the native one may not be signed in at all.
     fn limits_snapshot(
         &self,
-        snapshot: &mut Option<crate::gate::RateLimits>,
+        snapshot: &mut LimitsByBackend,
+        backend: &CodexBackend,
     ) -> Result<crate::gate::RateLimits> {
-        if let Some(l) = snapshot {
-            return Ok(l.clone());
-        }
-        let l = self.read_limits()?;
-        *snapshot = Some(l.clone());
-        Ok(l)
+        snapshot
+            .entry(backend.clone())
+            .or_insert_with(|| self.read_limits(backend).map_err(|e| format!("{e:#}")))
+            .clone()
+            .map_err(anyhow::Error::msg)
     }
 
-    fn read_limits(&self) -> Result<crate::gate::RateLimits> {
-        let mut app = AppServer::start_for(crate::wsl::active())?;
+    fn read_limits(&self, backend: &CodexBackend) -> Result<crate::gate::RateLimits> {
+        let mut app = AppServer::start_for(backend.clone())?;
         app.limits()
     }
 
@@ -684,7 +691,7 @@ mod tests {
         let base = Utc::now();
         Schedule {
             id: id.into(),
-            backend: crate::wsl::CodexBackend::Native,
+            backend: CodexBackend::Native,
             thread_id: thread.into(),
             new_session: None,
             message: "m".into(),

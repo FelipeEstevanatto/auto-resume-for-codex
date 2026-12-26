@@ -139,14 +139,24 @@ pub fn file(path: &Path) -> Result<Attachment> {
     file_for(&crate::wsl::active(), path)
 }
 
+/// A path typed as the WSL distro spells it, as this computer can open it.
+fn on_this_computer(backend: &crate::wsl::CodexBackend, path: &Path) -> std::path::PathBuf {
+    match path.to_str() {
+        Some(p) => crate::wsl::display_path(p, backend).into(),
+        None => path.to_owned(),
+    }
+}
+
 /// Same as [`file`], but stores the path in the spelling `backend` uses (Linux
 /// `/mnt/c/...` for a WSL Codex).
 pub fn file_for(backend: &crate::wsl::CodexBackend, path: &Path) -> Result<Attachment> {
+    let path = &on_this_computer(backend, path);
     let abs = std::fs::canonicalize(path).with_context(|| format!("file not found: {}", path.display()))?;
     if !abs.is_file() {
         bail!("not a file: {}", abs.display());
     }
-    let stored = crate::wsl::prompt_path(&abs.to_string_lossy(), backend);
+    let stored = crate::wsl::prompt_path(&abs.to_string_lossy(), backend)
+        .with_context(|| format!("{} can't be reached from {}", abs.display(), backend.label()))?;
     Ok(Attachment::File { name: file_name(&abs), path: stored })
 }
 
@@ -158,6 +168,7 @@ pub fn image(path: &Path) -> Result<(Attachment, bool)> {
 
 /// Same as [`image`], with the backend's path spelling for large images.
 pub fn image_for(backend: &crate::wsl::CodexBackend, path: &Path) -> Result<(Attachment, bool)> {
+    let path = &on_this_computer(backend, path);
     let abs = std::fs::canonicalize(path).with_context(|| format!("image not found: {}", path.display()))?;
     let meta = std::fs::metadata(&abs).with_context(|| format!("inspect {}", abs.display()))?;
     if meta.len() > MAX_IMAGE_BYTES as u64 {

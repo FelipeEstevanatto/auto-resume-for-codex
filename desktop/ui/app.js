@@ -1398,7 +1398,8 @@ function renderProjectSelect() {
   for (const p of projects) {
     const root = p.roots && p.roots[0] ? p.roots[0].path : "";
     if (!root) continue;
-    addOpt(`proj:${p.id}`, projectName(p));
+    const wsl = (p.backend || "").startsWith("wsl:");
+    addOpt(`proj:${p.id}`, wsl ? `${projectName(p)} · WSL` : projectName(p));
   }
   sel.value = match ? `proj:${match.id}` : unset ? "__unset__" : "";
   renderNsSummary();
@@ -1412,7 +1413,7 @@ function workspaceKey(dir) {
   if (/Win/i.test(navigator.platform || navigator.userAgent)) {
     if (/^\\\\\?\\UNC\\/i.test(d)) d = "\\\\" + d.slice(8);
     else if (/^\\\\\?\\[A-Za-z]:/.test(d)) d = d.slice(4);
-    d = d.toLowerCase();
+    if (!d.startsWith("/")) d = d.toLowerCase(); // a WSL folder keeps its case
   }
   const t = d.replace(/[\\/]+$/, "");
   return t || d;
@@ -2331,7 +2332,8 @@ function renderChooser() {
     }
     const d = document.createElement("span");
     d.className = "d";
-    d.textContent = [basename(x.cwd), fmtAgo(x.updated_at)].filter(Boolean).join(" · ");
+    const wsl = (x.backend || "").startsWith("wsl:") && "WSL";
+    d.textContent = [wsl, basename(x.cwd), fmtAgo(x.updated_at)].filter(Boolean).join(" · ");
     b.append(top, d);
     b.addEventListener("click", () => chooseChat(x.id));
     li.appendChild(b);
@@ -2980,12 +2982,10 @@ el.queue.addEventListener("click", async () => {
     keep_awake: el.wake.checked,
     attachments: attInputs(),
   };
-  if (!editing) {
-    // Each thread belongs to one Codex CLI (native or a WSL distro). Preserve it so
-    // the schedule is delivered through the same CLI even if the backend changes later.
-    const chosen = payload && (payload.threads || []).find((x) => x.id === threadId);
-    req.backend = (chosen && chosen.backend) || (payload && payload.backend) || undefined;
-  }
+  // Each chat belongs to one Codex (this computer's or a WSL distro's); the schedule goes
+  // through that one. A new session uses the one whose projects the panel lists.
+  const chosen = !newSession && payload && (payload.threads || []).find((x) => x.id === threadId);
+  req.backend = (chosen && chosen.backend) || (!editing && payload && payload.backend) || undefined;
   const key = draftKey();
   el.queue.disabled = true;
   try {
@@ -3200,6 +3200,8 @@ document.addEventListener("keydown", (e) => {
 const RESET_MAX_AGE_MS = 5 * 60e3;
 let resetReadAt = 0; // when reset_info last succeeded (ms)
 let resetBusy = false;
+let resetAgain = false; // asked for while a read was running, which may be of another Codex
+let resetBackend = "native"; // whose limits are shown
 async function refreshReset(maxAge = 0) {
   if (resetBusy || Date.now() - resetReadAt < maxAge) return;
   resetBusy = true;
@@ -3221,12 +3223,21 @@ async function refreshReset(maxAge = 0) {
     return; // keep the cached reset time
   } finally {
     resetBusy = false;
+    if (resetAgain) { resetAgain = false; refreshReset(); }
   }
   if (!changed) return;
   renderPill();
   if (!panelOpen) return;
   renderTiming();
   fit();
+}
+
+/** The open chat belongs to another Codex than before (Windows or WSL): read its limits. */
+function followBackend(backend) {
+  if (!backend || backend === resetBackend) return;
+  resetBackend = backend;
+  if (resetBusy) resetAgain = true;
+  else refreshReset();
 }
 
 let detectSeq = 0;
@@ -3271,6 +3282,7 @@ async function detect({ retry = 0, beforeDetect } = {}) {
   windowLoading = false;
   loadingThreads = [];
   payload = next;
+  followBackend(payload.backend);
   renderWaiting();
   const resolved = payload.resolved;
   const isNewScreen = payload.screen === "new_session";
@@ -3798,7 +3810,16 @@ async function start() {
     listen("locale-changed", (e) => applyLocale(e.payload));
     listen("theme-changed", (e) => applyTheme(e.payload));
     listen("default-prompt-changed", (e) => applyDefaultPrompt(e.payload));
-    listen("settings-changed", () => { loadRecentSessions(); });
+    // Another Codex was chosen: what the panel shows came from the old one.
+    listen("settings-changed", () => {
+      loadRecentSessions();
+      if (resetBusy) resetAgain = true;
+      else refreshReset();
+      if (!panelOpen || recentOnly) return;
+      if (snapshot() !== baseline) saveDraft();
+      detect();
+      if (newSession) { loadProjects(); loadModels(); }
+    });
     listen("files-dropped", (e) => { if (panelOpen) addPaths(e.payload); });
     listen("files-dragging", (e) => { if (dropboxOpen) renderDropText(e.payload); });
     listen("codex-bounds", (e) => { if (!panelOpen && !drag && !dragView) lastBounds = e.payload; });

@@ -221,9 +221,7 @@ pub struct PopoverState {
     follow_up: &'static str,
     needs_accessibility: bool,
     sessions_running: bool,
-    /// Active Codex backend (`native` or `wsl:<distro>`) and its choices.
-    backend: String,
-    backend_label: String,
+    /// The Codex CLIs to choose from: id (`native` or `wsl:<distro>`) and name.
     backends: Vec<(String, String)>,
     wsl_distro: String,
 }
@@ -236,6 +234,11 @@ pub async fn popover_state() -> Result<PopoverState, String> {
 
 fn state() -> PopoverState {
     let store = Store::open().ok();
+    // The choice in effect (AUTO_RESUME_WSL_DISTRO wins over the saved one), offered even
+    // while its distro is stopped.
+    let saved = auto_resume::wsl::configured();
+    let mut backends = auto_resume::wsl::available_backends();
+    backends.extend(saved.clone().filter(|b| !backends.contains(b)));
     PopoverState {
         version: auto_resume::version_label(),
         license: auto_resume::LICENSE_LINE,
@@ -252,13 +255,8 @@ fn state() -> PopoverState {
         follow_up: store.as_ref().map(|s| s.follow_up()).unwrap_or(FollowUp::Empty).as_str(),
         needs_accessibility: platform::gui().accessibility_permission_needed(),
         sessions_running: auto_resume::codex::standalone_sessions_running() > 0,
-        backend: auto_resume::wsl::active().as_id(),
-        backend_label: auto_resume::wsl::active().label(),
-        backends: auto_resume::wsl::available_backends()
-            .into_iter()
-            .map(|b| (b.as_id(), b.label()))
-            .collect(),
-        wsl_distro: store.as_ref().and_then(|s| s.wsl_distro()).unwrap_or_default(),
+        backends: backends.iter().map(|b| (b.as_id(), b.label())).collect(),
+        wsl_distro: saved.map(|b| b.as_id()).unwrap_or_default(),
     }
 }
 
@@ -321,22 +319,15 @@ fn set(app: &tauri::AppHandle, key: &str, value: &str) -> Result<(), String> {
             store()?.set_follow_up(next).map_err(|e| format!("{e:#}"))?;
         }
         "wsl_distro" => {
-            let value = value.trim();
-            if !value.is_empty()
-                && !value.eq_ignore_ascii_case("auto")
-                && auto_resume::wsl::CodexBackend::parse(value).is_none()
-            {
-                return Err(format!("unknown Codex backend {value}"));
-            }
-            store()?.set_wsl_distro(value).map_err(|e| format!("{e:#}"))?;
+            let value = auto_resume::wsl::checked_setting(value).map_err(|e| format!("{e:#}"))?;
+            store()?.set_wsl_distro(&value).map_err(|e| format!("{e:#}"))?;
             auto_resume::wsl::clear_active();
-            let _ = app.emit("settings-changed", value.to_string());
+            let _ = app.emit("settings-changed", value);
         }
         "projectless_root" => {
             let value = value.trim();
             if !value.is_empty() {
-                let display = auto_resume::wsl::map_cwd_for_backend(value, &auto_resume::wsl::active());
-                auto_resume::codex::validate_projectless_root(&display).map_err(|e| format!("{e:#}"))?;
+                auto_resume::service::check_projectless_root(value).map_err(|e| format!("{e:#}"))?;
             }
             store()?.set_projectless_root(value).map_err(|e| format!("{e:#}"))?;
         }
@@ -389,11 +380,10 @@ pub async fn popover_pick_projectless(app: tauri::AppHandle) -> Result<(), Strin
     if PICKING.swap(true, Ordering::SeqCst) {
         return Ok(());
     }
-    let start = auto_resume::service::projectless_root().filter(|p| p.is_dir());
     let handle = app.clone();
     let picked = tauri::async_runtime::spawn_blocking(move || {
         let mut dialog = handle.dialog().file();
-        if let Some(dir) = start {
+        if let Some(dir) = auto_resume::service::projectless_picker_start() {
             dialog = dialog.set_directory(dir);
         }
         dialog.blocking_pick_folder().and_then(|f| f.into_path().ok())
@@ -405,8 +395,8 @@ pub async fn popover_pick_projectless(app: tauri::AppHandle) -> Result<(), Strin
     }
     let Some(path) = picked.map_err(|e| format!("folder picker failed: {e}"))? else { return Ok(()) };
     let path = path.to_string_lossy().into_owned();
-    auto_resume::codex::validate_projectless_root(&path).map_err(|e| format!("{e:#}"))?;
     tauri::async_runtime::spawn_blocking(move || {
+        auto_resume::service::check_projectless_root(&path).map_err(|e| format!("{e:#}"))?;
         Store::open().and_then(|s| s.set_projectless_root(&path)).map_err(|e| format!("{e:#}"))
     })
     .await

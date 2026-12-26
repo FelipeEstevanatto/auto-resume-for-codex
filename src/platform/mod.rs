@@ -26,6 +26,7 @@ pub mod macos;
 mod uia;
 #[cfg(windows)]
 pub mod windows;
+pub mod wsl;
 
 /// How this copy of the desktop app can replace itself with a newer release.
 #[derive(Debug, Clone, PartialEq, Eq)]

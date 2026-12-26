@@ -82,7 +82,7 @@ enum Cmd {
         #[arg(long = "image", value_name = "PATH")]
         images: Vec<std::path::PathBuf>,
         /// Codex backend: `native` (OS CLI), `auto` (detect), or `wsl:<distro>`.
-        /// Defaults to the detected/configured backend.
+        /// Default: the one that has the chat or project.
         #[arg(long)]
         backend: Option<String>,
     },
@@ -292,16 +292,6 @@ fn schedule(cli: ScheduleCli) -> Result<()> {
         files,
         images,
     } = cli;
-    if let Some(b) = backend.as_deref() {
-        if b.eq_ignore_ascii_case("auto") {
-            auto_resume::wsl::clear_active();
-        } else {
-            let parsed = auto_resume::wsl::CodexBackend::parse(b).ok_or_else(|| {
-                anyhow::anyhow!("unknown backend `{b}` (expected native, auto or wsl:<distro>)")
-            })?;
-            auto_resume::wsl::set_active(parsed);
-        }
-    }
     if message.trim().is_empty() {
         bail!("--message must not be empty");
     }
@@ -326,6 +316,20 @@ fn schedule(cli: ScheduleCli) -> Result<()> {
     } else {
         (FireKind::AfterReset, None)
     };
+
+    // Which Codex owns the chat or project; everything below is checked against it.
+    let backend = match backend.as_deref().filter(|b| !b.eq_ignore_ascii_case("auto")) {
+        // Checked and spelled like the setting.
+        Some(b) => auto_resume::wsl::CodexBackend::from_stored(&auto_resume::wsl::checked_setting(b)?),
+        None => match (&thread, &cwd) {
+            (Some(id), _) if !new_session => auto_resume::service::backend_of_thread(id)?,
+            (None, Some(dir)) if new_session => {
+                auto_resume::service::backend_of_project(&codex::normalized_workspace(dir.trim()))?
+            }
+            _ => auto_resume::wsl::active(),
+        },
+    };
+    auto_resume::wsl::set_active(backend.clone());
 
     let (thread_id, new_target) = if new_session {
         if thread.is_some() {
@@ -368,7 +372,8 @@ fn schedule(cli: ScheduleCli) -> Result<()> {
             }
         } else {
             let raw_cwd = cwd.context("--cwd (or --no-project) is required with --new-session")?;
-            let norm_cwd = codex::normalized_workspace(raw_cwd.trim()).into_owned();
+            let norm_cwd = codex::normalized_workspace(raw_cwd.trim());
+            let norm_cwd = auto_resume::wsl::map_cwd_for_backend(&norm_cwd, &backend);
             codex::validate_workspace(&norm_cwd)?;
             let found = codex::require_project(&norm_cwd)?;
             if let Some(id) = project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -434,7 +439,7 @@ fn schedule(cli: ScheduleCli) -> Result<()> {
     let now = Utc::now();
     let s = Schedule {
         id: Uuid::new_v4().to_string(),
-        backend: auto_resume::wsl::active(),
+        backend,
         thread_id,
         new_session: new_target,
         message,
@@ -636,6 +641,10 @@ fn no_project_folder() -> String {
         .unwrap_or_else(|| "(no home folder)".into())
 }
 
+fn wsl_distro() -> String {
+    auto_resume::wsl::configured().map_or_else(|| "auto".into(), |b| b.as_id())
+}
+
 fn config(action: Option<ConfigCmd>) -> Result<()> {
     let store = Store::open()?;
     let supported = "stagger-minutes (0-60; default 2; 0 disables), \
@@ -656,7 +665,7 @@ fn config(action: Option<ConfigCmd>) -> Result<()> {
             println!("focus-refresh = {}", store.focus_refresh());
             println!("restart-prompt = {}", store.restart_prompt());
             println!("no-project-folder = {}", no_project_folder());
-            println!("wsl-distro = {}", store.wsl_distro().unwrap_or_else(|| "auto".into()));
+            println!("wsl-distro = {}", wsl_distro());
             println!("supported keys: {supported}");
             Ok(())
         }
@@ -682,7 +691,7 @@ fn config(action: Option<ConfigCmd>) -> Result<()> {
                 Ok(())
             }
             "wsl_distro" => {
-                println!("{}", store.wsl_distro().unwrap_or_else(|| "auto".into()));
+                println!("{}", wsl_distro());
                 Ok(())
             }
             _ => bail!("unknown setting `{key}`; supported: {supported}"),
@@ -711,7 +720,7 @@ fn config(action: Option<ConfigCmd>) -> Result<()> {
                 if value.eq_ignore_ascii_case("default") || value.is_empty() {
                     store.set_projectless_root("")?;
                 } else {
-                    codex::validate_projectless_root(value)?;
+                    auto_resume::service::check_projectless_root(value)?;
                     store.set_projectless_root(value)?;
                 }
                 println!("no-project-folder = {}", no_project_folder());
@@ -730,16 +739,8 @@ fn config(action: Option<ConfigCmd>) -> Result<()> {
                 Ok(())
             }
             "wsl_distro" => {
-                let value = value.trim();
-                if !value.is_empty()
-                    && !value.eq_ignore_ascii_case("auto")
-                    && auto_resume::wsl::CodexBackend::parse(value).is_none()
-                {
-                    bail!("wsl-distro must be auto, native, or wsl:<distro>");
-                }
-                store.set_wsl_distro(value)?;
-                auto_resume::wsl::clear_active();
-                println!("wsl-distro = {}", store.wsl_distro().unwrap_or_else(|| "auto".into()));
+                store.set_wsl_distro(&auto_resume::wsl::checked_setting(&value)?)?;
+                println!("wsl-distro = {}", wsl_distro());
                 Ok(())
             }
             "follow_up" => {
@@ -810,19 +811,14 @@ fn doctor() -> Result<()> {
     println!("auto-resume {}", auto_resume::version_label());
     println!("data dir: {}", paths::data_dir()?.display());
     let backend = auto_resume::wsl::active();
-    println!("backend: {} ({})", backend.as_id(), backend.label());
-    #[cfg(windows)]
-    println!(
-        "backends available: {}",
-        auto_resume::wsl::available_backends()
-            .iter()
-            .map(|b| b.as_id())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    let available = auto_resume::wsl::available_backends();
+    if backend.is_wsl() || available.len() > 1 {
+        let ids: Vec<_> = available.iter().map(|b| b.as_id()).collect();
+        println!("backend: {} (available: {})", backend.as_id(), ids.join(", "));
+    }
     match auto_resume::wsl::codex_path_for(&backend) {
-        Some(p) => println!("codex: {p}"),
-        None => println!("codex: ERROR no codex found for backend {}", backend.as_id()),
+        Ok(p) => println!("codex: {p}"),
+        Err(e) => println!("codex: ERROR {e:#}"),
     }
     match codex::codex_version() {
         Ok(v) => println!("codex version: {v}"),
@@ -883,27 +879,17 @@ fn detect(profile: Option<std::path::PathBuf>, explain: bool, print_default: boo
         println!("WARNING: {e}");
     }
     println!("profile: {}", compiled.source);
-    let mut app = None;
-    let mut threads = Vec::new();
-    for backend in auto_resume::wsl::available_backends() {
-        let Ok(mut candidate) = codex::AppServer::start_for(backend.clone()) else { continue };
-        let Ok(list) = candidate.thread_list(None) else { continue };
-        if app.is_none() || (threads.is_empty() && !list.is_empty()) {
-            app = Some((candidate, backend));
-            threads = list;
-        }
-        if !threads.is_empty() {
-            break;
-        }
+    let chats = auto_resume::service::Chats::read()?;
+    let threads = &chats.threads;
+    if chats.backends.len() > 1 || chats.backends[0].is_wsl() {
+        let ids: Vec<_> = chats.backends.iter().map(|b| b.as_id()).collect();
+        println!("chats listed by: {}", ids.join(", "));
     }
-    let (_app, backend) = app.context("start app-server (read-only)")?;
-    auto_resume::wsl::set_active(backend.clone());
-    println!("backend: {} ({})", backend.as_id(), backend.label());
     let schedules = Store::open()
         .and_then(|s| s.scheduled_threads())
         .unwrap_or_default();
     let p = platform::current();
-    let d = header::detect(p, &compiled, &threads, &schedules);
+    let d = header::detect(p, &compiled, threads, &schedules);
     if !p.title_names_chat() {
         println!("window title: not used on this platform (it doesn't name the chat)");
     } else if let Some(e) = &d.title_error {
@@ -947,7 +933,12 @@ fn detect(profile: Option<std::path::PathBuf>, explain: bool, print_default: boo
         Some(m) => {
             println!("tier: {} (confidence {:.2})", m.tier, m.confidence);
             match (&m.resolved, m.ambiguous) {
-                (Some(r), _) => println!("open chat: {} ({})", r.name, r.id),
+                (Some(r), _) => {
+                    println!("open chat: {} ({})", r.name, r.id);
+                    if let Some(b) = chats.owner(&r.id).filter(|b| b.is_wsl()) {
+                        println!("backend: {}", b.as_id());
+                    }
+                }
                 (None, true) => println!("open chat: ambiguous ({} candidates; the panel shows a picker)", m.candidates.len()),
                 (None, false) => println!("open chat: not resolved (the panel shows a picker)"),
             }
@@ -962,7 +953,7 @@ fn detect(profile: Option<std::path::PathBuf>, explain: bool, print_default: boo
                 false,
                 || platform::TitleProbe::Unavailable(String::new()),
                 |q| p.focused_window_ui(q),
-                &threads,
+                threads,
                 &schedules,
             );
             let r = h.result.as_ref();

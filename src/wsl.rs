@@ -1,23 +1,15 @@
-//! Codex backend selection: the CLI installed on this OS, or a CLI running inside
-//! a WSL2 distro on Windows.
+//! Which Codex owns a chat: the CLI installed on this OS, or one inside a WSL distro.
 //!
-//! A Windows process cannot read the thread store of a Codex CLI installed inside
-//! WSL2 (`~/.codex` in the distro is a different filesystem). Conversely, the
-//! Linux `codex` cannot see Windows threads. Each chat therefore belongs to one
-//! backend, identified by [`CodexBackend`], and schedules remember that backend so
-//! they are delivered through the same CLI that listed the chat.
-//!
-//! All `codex` processes are started through [`command_for`]:
-//!   - [`CodexBackend::Native`] runs the OS-native `codex` directly.
-//!   - `CodexBackend::Wsl(distro)` runs `wsl.exe -d <distro> [--cd <dir>] --
-//!     <linux-codex>`, so `codex app-server` speaks JSON-RPC over `wsl.exe`'s
-//!     stdin/stdout pipes and `codex queue` receives its argv unchanged.
+//! Each has its own chats, so a schedule remembers its [`CodexBackend`] and is delivered
+//! through the CLI that listed the chat. The `wsl.exe` calls are in `platform::wsl`.
 
 use std::collections::HashMap;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
+use crate::platform::wsl as os;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// `AUTO_RESUME_WSL_DISTRO` forces a backend: `native`, `auto`, `wsl:<distro>` or
@@ -31,7 +23,7 @@ pub const DISTRO_SETTING: &str = "wsl_distro";
 pub enum CodexBackend {
     /// The CLI installed for the OS running auto-resume.
     Native,
-    /// The CLI installed inside this WSL2 distro (Windows host only).
+    /// The CLI installed inside this WSL distro (Windows host only).
     Wsl(String),
 }
 
@@ -59,6 +51,12 @@ impl CodexBackend {
             Some(_) => None,
             None => Some(Self::Wsl(value.to_owned())),
         }
+    }
+
+    /// A saved backend. One this build can't read stays an unusable WSL backend, so its
+    /// prompt fails instead of going to another Codex.
+    pub fn from_stored(id: &str) -> Self {
+        Self::parse(id).unwrap_or_else(|| Self::Wsl(id.to_owned()))
     }
 
     pub fn distro(&self) -> Option<&str> {
@@ -108,193 +106,205 @@ impl std::fmt::Display for CodexBackend {
     }
 }
 
-/// The backend chosen for the current detection / settings view. Set by
-/// `service::detect_active` once it knows which CLI listed the open chat, and by
-/// the scheduler before delivering a schedule.
-static ACTIVE: OnceLock<Mutex<Option<CodexBackend>>> = OnceLock::new();
+/// The backend of the open chat, set by `service::detect_active`: what the panel's
+/// folder, skill and limit lookups use when nothing names one.
+static ACTIVE: Mutex<Option<CodexBackend>> = Mutex::new(None);
 
-fn active_slot() -> &'static Mutex<Option<CodexBackend>> {
-    ACTIVE.get_or_init(|| Mutex::new(None))
-}
-
-fn default_slot() -> &'static Mutex<Option<CodexBackend>> {
-    static DEFAULT: OnceLock<Mutex<Option<CodexBackend>>> = OnceLock::new();
-    DEFAULT.get_or_init(|| Mutex::new(None))
-}
-
-fn available_slot() -> &'static Mutex<Option<Vec<CodexBackend>>> {
-    static AVAILABLE: OnceLock<Mutex<Option<Vec<CodexBackend>>>> = OnceLock::new();
-    AVAILABLE.get_or_init(|| Mutex::new(None))
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn active() -> CodexBackend {
-    if let Some(backend) = active_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
+    if let Some(backend) = lock(&ACTIVE).clone() {
         return backend;
     }
-    let mut def = default_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(backend) = def.clone() {
-        return backend;
+    match configured() {
+        Some(backend) => backend,
+        None if crate::codex::native_codex_available() => CodexBackend::Native,
+        None => available_backends().into_iter().next().unwrap_or(CodexBackend::Native),
     }
-    let backend = configured().unwrap_or_else(|| available_backends().into_iter().next().unwrap_or(CodexBackend::Native));
-    *def = Some(backend.clone());
-    backend
 }
 
 pub fn set_active(backend: CodexBackend) {
-    *active_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(backend);
+    *lock(&ACTIVE) = Some(backend);
 }
 
-/// Clear the in-memory choice and discovery cache (tests and `config set`).
+/// Forget the choice and what was found in the distros (after a settings change).
 pub fn clear_active() {
-    *active_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *default_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    *available_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
-    let _ = cache().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *lock(&ACTIVE) = None;
+    lock(found()).clear();
 }
 
-fn cache() -> &'static Mutex<HashMap<String, Option<String>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// What a distro had when last asked: its codex, or None (none, or it didn't work).
+type Found = HashMap<String, (Instant, Option<String>)>;
+
+fn found() -> &'static Mutex<Found> {
+    static FOUND: OnceLock<Mutex<Found>> = OnceLock::new();
+    FOUND.get_or_init(Mutex::default)
+}
+
+/// How long auto-detection leaves a distro without a working codex alone.
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// `retry`: ask again even if the distro had none a moment ago.
+fn wsl_codex(distro: &str, retry: bool) -> Option<String> {
+    if let Some((at, path)) = lock(found()).get(distro) {
+        if path.is_some() || (!retry && at.elapsed() < RETRY_AFTER) {
+            return path.clone();
+        }
+    }
+    let path = os::codex_path(distro);
+    lock(found()).insert(distro.to_owned(), (Instant::now(), path.clone()));
+    path
+}
+
+/// A backend that failed to answer: auto-detection skips its distro for a while.
+pub fn note_failure(backend: &CodexBackend) {
+    if let CodexBackend::Wsl(distro) = backend {
+        lock(found()).insert(distro.clone(), (Instant::now(), None));
+    }
 }
 
 /// Explicit backend from `AUTO_RESUME_WSL_DISTRO` or the `wsl_distro` setting.
 /// `None` means auto-detect.
 pub fn configured() -> Option<CodexBackend> {
     let raw = std::env::var(DISTRO_ENV).ok().filter(|v| !v.trim().is_empty()).or_else(|| {
-        crate::store::Store::open()
-            .ok()
-            .and_then(|s| s.setting(DISTRO_SETTING).ok().flatten())
-            .filter(|v| !v.trim().is_empty())
+        crate::store::Store::open().ok().and_then(|s| s.wsl_distro()).filter(|v| !v.trim().is_empty())
     })?;
     CodexBackend::parse(&raw)
 }
 
-/// Backends in preference order that are usable on this machine. On Windows this
-/// is the native CLI plus every WSL distro that has a `codex` on its login PATH.
-pub fn available_backends() -> Vec<CodexBackend> {
-    if let Some(cached) = available_slot().lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return cached;
+/// Check a `wsl_distro` setting and spell it as it is saved: "" (auto), "native", or
+/// "wsl:<distro>" with the installed distro's own spelling.
+pub fn checked_setting(value: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() || value.eq_ignore_ascii_case("auto") {
+        return Ok(String::new());
     }
+    match CodexBackend::parse(value) {
+        Some(CodexBackend::Native) => Ok(CodexBackend::Native.as_id()),
+        Some(CodexBackend::Wsl(name)) => os::distros(false)
+            .into_iter()
+            .find(|d| d.eq_ignore_ascii_case(&name))
+            .map(|d| CodexBackend::Wsl(d).as_id())
+            .with_context(|| format!("no WSL distro named `{name}` on this computer")),
+        None => bail!("choose auto, native, or a WSL distro name"),
+    }
+}
+
+/// The Codex CLIs usable now: this OS's, and those in *running* WSL distros. A stopped
+/// distro is never started just to look (the app's own WSL connection keeps its running).
+pub fn available_backends() -> Vec<CodexBackend> {
     let mut out = Vec::new();
     if crate::codex::native_codex_available() {
         out.push(CodexBackend::Native);
     }
-    #[cfg(windows)]
-    for distro in wsl_distros() {
-        if wsl_codex_path(&distro).is_some() {
-            out.push(CodexBackend::Wsl(distro));
-        }
-    }
+    out.extend(os::distros(true).into_iter().filter(|d| wsl_codex(d, false).is_some()).map(CodexBackend::Wsl));
     if out.is_empty() {
         out.push(CodexBackend::Native);
     }
-    *available_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(out.clone());
     out
 }
 
-/// Path to the `codex` executable used by `backend`, for `doctor`.
-pub fn codex_path_for(backend: &CodexBackend) -> Option<String> {
+/// The backends whose chats are shown: the configured one, else all available.
+pub fn backends_in_use() -> Vec<CodexBackend> {
+    configured().map_or_else(available_backends, |b| vec![b])
+}
+
+/// Path of the `codex` that `backend` runs, for `doctor`.
+pub fn codex_path_for(backend: &CodexBackend) -> Result<String> {
     match backend {
-        CodexBackend::Native => crate::codex::native_command()
-            .ok()
-            .and_then(|c| c.get_program().to_str().map(str::to_owned)),
-        #[cfg(windows)]
-        CodexBackend::Wsl(distro) => wsl_codex_path(distro),
-        #[cfg(not(windows))]
-        CodexBackend::Wsl(_) => None,
+        CodexBackend::Native => Ok(crate::codex::resolve_codex()?.display().to_string()),
+        CodexBackend::Wsl(distro) => required_wsl_codex(distro),
     }
+}
+
+fn required_wsl_codex(distro: &str) -> Result<String> {
+    wsl_codex(distro, true).with_context(|| {
+        format!("no Linux Codex CLI found in the WSL distro `{distro}` (install it there and run `codex login`)")
+    })
 }
 
 /// Start `codex` for `backend`. Callers append subcommands and arguments as usual.
 pub fn command_for(backend: &CodexBackend) -> Result<Command> {
-    match backend {
-        CodexBackend::Native => crate::codex::native_command(),
-        #[cfg(windows)]
-        CodexBackend::Wsl(distro) => match wsl_command(distro, None) {
-            Some(cmd) => Ok(cmd),
-            None => bail!("no `codex` found in WSL distro `{distro}` (run `codex login` there and add it to PATH)"),
-        },
-        #[cfg(not(windows))]
-        CodexBackend::Wsl(_) => bail!("WSL backends are only available on Windows"),
-    }
+    command_in(backend, None)
 }
 
-/// Start `codex` for `backend` in `cwd`, used by `codex app-server`. On Windows
-/// with a WSL backend the directory is passed to `wsl.exe --cd` as a Linux path,
-/// so the child's `Command::current_dir` stays on the Windows host.
+/// Start `codex` for `backend` in `cwd`.
 pub fn command_in(backend: &CodexBackend, cwd: Option<&str>) -> Result<Command> {
+    let cwd = cwd.filter(|d| !d.trim().is_empty());
     match backend {
         CodexBackend::Native => {
             let mut cmd = crate::codex::native_command()?;
-            if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
-                if std::path::Path::new(dir).is_dir() {
-                    cmd.current_dir(dir);
-                }
+            if let Some(dir) = cwd.filter(|d| std::path::Path::new(d).is_dir()) {
+                cmd.current_dir(dir);
             }
             Ok(cmd)
         }
-        #[cfg(windows)]
         CodexBackend::Wsl(distro) => {
-            let linux_cwd = cwd
-                .filter(|d| !d.trim().is_empty())
-                .map(|d| map_cwd_for_backend(d, backend));
-            match wsl_command(distro, linux_cwd.as_deref()) {
-                Some(cmd) => Ok(cmd),
-                None => bail!("no `codex` found in WSL distro `{distro}` (run `codex login` there and add it to PATH)"),
-            }
+            let codex = required_wsl_codex(distro)?;
+            let cwd = cwd.map(|d| map_cwd_for_backend(d, backend));
+            Ok(os::codex_command(distro, &codex, cwd.as_deref()))
         }
-        #[cfg(not(windows))]
-        CodexBackend::Wsl(_) => bail!("WSL backends are only available on Windows"),
     }
 }
 
-/// Translate a Windows path into the path the same file has inside `distro`.
-/// Linux paths are returned unchanged. UNC `\\wsl$\<distro>\...` becomes
-/// `/...`; a drive path `C:\foo` becomes `/mnt/c/foo`.
-pub fn win_to_wsl(path: &str, distro: &str) -> String {
+/// `/mnt/c/foo` as `C:\foo`: a Windows drive as WSL mounts it by default.
+pub fn drive_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/mnt/")?;
+    let drive = rest.chars().next().filter(char::is_ascii_alphabetic)?;
+    let tail = &rest[1..];
+    (tail.is_empty() || tail.starts_with('/'))
+        .then(|| format!("{}:\\{}", drive.to_ascii_uppercase(), tail.trim_start_matches('/').replace('/', "\\")))
+}
+
+/// The path a file has inside `distro`: `C:\foo` is `/mnt/c/foo`, `\\wsl$\<distro>\x` is
+/// `/x`, and a Linux path stays. None if the distro can't reach it (another distro, a
+/// network share).
+pub fn win_to_wsl(path: &str, distro: &str) -> Option<String> {
     if path.starts_with('/') {
-        return path.to_owned();
+        return Some(path.to_owned());
     }
     // `std::fs::canonicalize` on Windows produces `\\?\C:\...` or `\\?\UNC\wsl$\...`.
     let raw = path.replace('\\', "/");
-    let slash = if let Some(rest) = raw.strip_prefix("//?/UNC/") {
-        format!("//{rest}")
-    } else {
-        raw.strip_prefix("//?/").unwrap_or(&raw).to_owned()
+    let slash = match raw.strip_prefix("//?/UNC/") {
+        Some(rest) => format!("//{rest}"),
+        None => raw.strip_prefix("//?/").unwrap_or(&raw).to_owned(),
     };
-    let lower = slash.to_ascii_lowercase();
-    for prefix in [format!("//wsl$/{distro}/"), format!("//wsl.localhost/{distro}/")] {
-        if lower.starts_with(&prefix.to_ascii_lowercase()) {
-            return format!("/{}", &slash[prefix.len()..]);
+    for host in ["wsl$", "wsl.localhost"] {
+        let prefix = format!("//{host}/{distro}/");
+        if slash.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(&prefix)) {
+            return Some(format!("/{}", &slash[prefix.len()..]));
         }
     }
-    let bytes = slash.as_bytes();
-    if bytes.len() >= 3 && bytes[1] == b':' && bytes[2] == b'/' && bytes[0].is_ascii_alphabetic() {
-        return format!("/mnt/{}{}", bytes[0].to_ascii_lowercase() as char, &slash[2..]);
-    }
-    slash
+    let b = slash.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'/')
+        .then(|| format!("/mnt/{}{}", b[0].to_ascii_lowercase() as char, &slash[2..]))
 }
 
-/// Translate a path inside `distro` into a Windows UNC path so `std::fs`
-/// checks on the Windows host can see it. Other paths are unchanged.
+/// The Windows spelling of a path inside `distro`.
 pub fn wsl_to_win(path: &str, distro: &str) -> String {
     if !path.starts_with('/') {
         return path.to_owned();
     }
-    let distro = distro.replace('\\', "").replace('/', "");
-    format!(r"\\wsl$\{distro}\{}", path.trim_start_matches('/')).replace('/', "\\")
+    drive_path(path)
+        .unwrap_or_else(|| format!(r"\\wsl$\{distro}\{}", path.trim_start_matches('/').replace('/', "\\")))
 }
 
-/// Path to hand to `wsl.exe --cd` for `cwd` under `backend`.
+/// `cwd` as `backend` spells it; one it can't reach stays as it is (and is then refused).
 pub fn map_cwd_for_backend(cwd: &str, backend: &CodexBackend) -> String {
+    prompt_path(cwd, backend).unwrap_or_else(|| cwd.to_owned())
+}
+
+/// The path to name in a prompt for a file chosen on this computer.
+pub fn prompt_path(path: &str, backend: &CodexBackend) -> Option<String> {
     match backend {
-        CodexBackend::Native => cwd.to_owned(),
-        CodexBackend::Wsl(distro) => win_to_wsl(cwd, distro),
+        CodexBackend::Native => Some(path.to_owned()),
+        CodexBackend::Wsl(distro) => win_to_wsl(path, distro),
     }
 }
 
-/// Path to show / check on the OS running auto-resume for a path reported by
-/// `backend` (Windows sees a WSL path through `\\wsl$\<distro>\`).
+/// `path`, reported by `backend`, as this computer spells it.
 pub fn display_path(path: &str, backend: &CodexBackend) -> String {
     match backend {
         CodexBackend::Native => path.to_owned(),
@@ -304,174 +314,48 @@ pub fn display_path(path: &str, backend: &CodexBackend) -> String {
 
 /// Whether `path` is a directory on `backend`'s filesystem.
 pub fn path_is_dir(backend: &CodexBackend, path: &str) -> bool {
-    #[cfg(windows)]
-    if let CodexBackend::Wsl(distro) = backend {
-        return wsl_path_check(distro, path, true);
+    match backend {
+        CodexBackend::Native => std::path::Path::new(path).is_dir(),
+        CodexBackend::Wsl(distro) => win_to_wsl(path, distro).is_some_and(|p| os::is_dir(distro, &p)),
     }
-    std::path::Path::new(&display_path(path, backend)).is_dir()
 }
 
 /// Whether `path` is a regular file on `backend`'s filesystem.
 pub fn path_is_file(backend: &CodexBackend, path: &str) -> bool {
-    #[cfg(windows)]
-    if let CodexBackend::Wsl(distro) = backend {
-        return wsl_path_check(distro, path, false);
+    match backend {
+        CodexBackend::Native => std::path::Path::new(path).is_file(),
+        CodexBackend::Wsl(distro) => win_to_wsl(path, distro).is_some_and(|p| os::is_file(distro, &p)),
     }
-    std::path::Path::new(&display_path(path, backend)).is_file()
 }
 
 /// Create `path` (and ancestors) on `backend`'s filesystem.
 pub fn create_dir_all(backend: &CodexBackend, path: &str) -> bool {
-    #[cfg(windows)]
-    if let CodexBackend::Wsl(distro) = backend {
-        return wsl_mkdir(distro, path);
+    match backend {
+        CodexBackend::Native => std::fs::create_dir_all(path).is_ok(),
+        CodexBackend::Wsl(distro) => win_to_wsl(path, distro).is_some_and(|p| os::create_dir_all(distro, &p)),
     }
-    std::fs::create_dir_all(display_path(path, backend)).is_ok()
 }
 
-/// Create `path` only if it does not yet exist (used to allocate unique
-/// projectless session folders without clobbering an existing one).
+/// Create `path` only if it does not exist yet.
 pub fn create_dir_exclusive(backend: &CodexBackend, path: &str) -> bool {
-    #[cfg(windows)]
-    if let CodexBackend::Wsl(distro) = backend {
-        return wsl_mkdir_exclusive(distro, path);
+    match backend {
+        CodexBackend::Native => std::fs::create_dir(path).is_ok(),
+        CodexBackend::Wsl(distro) => win_to_wsl(path, distro).is_some_and(|p| os::create_dir(distro, &p)),
     }
-    std::fs::create_dir(display_path(path, backend)).is_ok()
 }
 
-/// Home folder of `backend` as that backend sees it (Linux `/home/...` for WSL).
+/// Home folder of `backend` as that backend spells it.
 pub fn home_dir(backend: &CodexBackend) -> Option<String> {
-    #[cfg(windows)]
-    if let CodexBackend::Wsl(distro) = backend {
-        return wsl_home(distro);
+    static HOMES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let CodexBackend::Wsl(distro) = backend else {
+        return crate::platform::current().home_dir().map(|p| p.to_string_lossy().into_owned());
+    };
+    if let Some((_, home)) = lock(&HOMES).iter().find(|(d, _)| d == distro) {
+        return Some(home.clone());
     }
-    let _ = backend;
-    crate::platform::current().home_dir().map(|p| p.to_string_lossy().into_owned())
-}
-
-/// Relative path shown in prompts: a native Windows path stays as chosen,
-/// a WSL path becomes its Linux spelling.
-pub fn prompt_path(path: &str, backend: &CodexBackend) -> String {
-    map_cwd_for_backend(path, backend)
-}
-
-// ---------- Windows: `wsl.exe` plumbing ----------
-
-#[cfg(windows)]
-fn wsl_exe() -> Command {
-    let mut cmd = Command::new("wsl.exe");
-    crate::platform::hide_console(&mut cmd);
-    cmd
-}
-
-/// Decode `wsl.exe --list --quiet`, which emits UTF-16LE with NUL separators on
-/// many Windows builds and plain UTF-8 on others.
-#[cfg(windows)]
-fn decode_wsl_output(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes.iter().take(32).any(|&b| b == 0) {
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-}
-
-#[cfg(windows)]
-fn wsl_output(args: &[&str]) -> Option<String> {
-    let out = wsl_exe().args(args).output().ok()?;
-    Some(decode_wsl_output(&out.stdout))
-}
-
-/// Installed WSL2 distro names, excluding infrastructure distros like
-/// `docker-desktop` that have no shell.
-#[cfg(windows)]
-pub fn wsl_distros() -> Vec<String> {
-    let text = wsl_output(&["--list", "--quiet"]).unwrap_or_default();
-    text.lines()
-        .map(str::trim)
-        .map(|s| s.trim_end_matches('\u{0}'))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter(|s| !s.to_ascii_lowercase().contains("docker-desktop"))
-        .map(str::to_owned)
-        .collect()
-}
-
-/// Path to the Linux `codex` executable inside `distro`, cached per process.
-/// Uses a login shell so `~/.local/bin` (the standalone installer's location)
-/// is on PATH, as well as npm/pnpm/bun installs.
-#[cfg(windows)]
-pub fn wsl_codex_path(distro: &str) -> Option<String> {
-    if let Some(hit) = cache().lock().unwrap_or_else(|e| e.into_inner()).get(distro) {
-        return hit.clone();
-    }
-    let script = r#"command -v codex 2>/dev/null || { p="$HOME/.local/bin/codex"; [ -x "$p" ] && printf '%s\n' "$p"; }"#;
-    let found = wsl_output(&["-d", distro, "--", "bash", "-lc", script])
-        .and_then(|out| out.lines().map(str::trim).find(|l| l.starts_with('/')).map(str::to_owned));
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(distro.to_owned(), found.clone());
-    found
-}
-
-#[cfg(windows)]
-fn wsl_home(distro: &str) -> Option<String> {
-    wsl_output(&["-d", distro, "--", "bash", "-lc", "printf '%s' \"$HOME\""])
-        .map(|s| s.trim().to_owned())
-        .filter(|s| s.starts_with('/'))
-}
-
-/// Build a `Command` that runs the Linux `codex` inside `distro`, optionally
-/// changing directory to `linux_cwd` first via `wsl.exe --cd`.
-#[cfg(windows)]
-pub fn wsl_command(distro: &str, linux_cwd: Option<&str>) -> Option<Command> {
-    let codex = wsl_codex_path(distro)?;
-    let mut cmd = wsl_exe();
-    cmd.args(["-d", distro]);
-    if let Some(dir) = linux_cwd.filter(|d| !d.is_empty()) {
-        cmd.arg("--cd").arg(dir);
-    }
-    cmd.arg("--").arg(codex);
-    for key in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
-        cmd.env_remove(key);
-    }
-    Some(cmd)
-}
-
-#[cfg(windows)]
-fn wsl_path_check(distro: &str, path: &str, is_dir: bool) -> bool {
-    let flag = if is_dir { "-d" } else { "-f" };
-    let test = format!("test {} \"$1\"", flag);
-    wsl_exe()
-        .args(["-d", distro, "--", "bash", "-lc", &test, "_", &map_cwd_for_backend(path, &CodexBackend::Wsl(distro.to_owned()))])
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(windows)]
-fn wsl_mkdir(distro: &str, path: &str) -> bool {
-    wsl_exe()
-        .args([
-            "-d", distro, "--", "bash", "-lc", "mkdir -p \"$1\"", "_",
-            &map_cwd_for_backend(path, &CodexBackend::Wsl(distro.to_owned())),
-        ])
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(windows)]
-fn wsl_mkdir_exclusive(distro: &str, path: &str) -> bool {
-    wsl_exe()
-        .args([
-            "-d", distro, "--", "bash", "-lc", "mkdir \"$1\" 2>/dev/null", "_",
-            &map_cwd_for_backend(path, &CodexBackend::Wsl(distro.to_owned())),
-        ])
-        .status()
-        .is_ok_and(|s| s.success())
+    let home = os::home_dir(distro)?;
+    lock(&HOMES).push((distro.clone(), home.clone()));
+    Some(home)
 }
 
 #[cfg(test)]
@@ -493,28 +377,51 @@ mod tests {
         assert!(serde_json::from_str::<CodexBackend>("\"bogus:x\"").is_err());
     }
 
+    fn to_wsl(path: &str, distro: &str) -> String {
+        win_to_wsl(path, distro).unwrap()
+    }
+
+    #[test]
+    fn an_unreadable_saved_backend_never_becomes_native() {
+        assert_eq!(CodexBackend::from_stored("native"), CodexBackend::Native);
+        assert_eq!(CodexBackend::from_stored("wsl:Ubuntu"), CodexBackend::Wsl("Ubuntu".into()));
+        for odd in ["ssh:host", "wsl:", "auto"] {
+            assert!(CodexBackend::from_stored(odd).is_wsl(), "{odd}");
+        }
+    }
+
+    #[test]
+    fn checks_the_setting() {
+        assert_eq!(checked_setting(" Auto ").unwrap(), "");
+        assert_eq!(checked_setting("Native").unwrap(), "native");
+        assert!(checked_setting("ssh:host").is_err());
+        assert!(checked_setting("wsl:no-such-distro").is_err());
+    }
+
+    #[test]
+    fn paths_a_distro_cannot_reach_are_refused() {
+        // Refused before anything runs in the distro.
+        let wsl = CodexBackend::Wsl("Ubuntu".into());
+        assert!(!create_dir_all(&wsl, r"\\server\share\x"));
+        assert_eq!(win_to_wsl(r"\\wsl$\Debian\home\a", "Ubuntu"), None);
+        assert_eq!(win_to_wsl(r"\\server\share\a.txt", "Ubuntu"), None);
+        assert_eq!(wsl_to_win("/mnt/c/work/a.txt", "Ubuntu"), r"C:\work\a.txt");
+        assert_eq!(wsl_to_win("/mnt/data/a.txt", "Ubuntu"), r"\\wsl$\Ubuntu\mnt\data\a.txt");
+    }
+
     #[test]
     fn translates_windows_and_wsl_paths() {
         let wsl = CodexBackend::Wsl("Ubuntu".into());
-        assert_eq!(win_to_wsl(r"C:\Users\felip\project", "Ubuntu"), "/mnt/c/Users/felip/project");
-        assert_eq!(win_to_wsl(r"\\wsl$\Ubuntu\home\estevanatto\projects\app", "Ubuntu"), "/home/estevanatto/projects/app");
-        assert_eq!(win_to_wsl(r"\\wsl.localhost\Ubuntu\home\estevanatto\app", "Ubuntu"), "/home/estevanatto/app");
-        assert_eq!(win_to_wsl(r"\\?\UNC\wsl$\Ubuntu\home\estevanatto\app", "Ubuntu"), "/home/estevanatto/app");
-        assert_eq!(win_to_wsl(r"\\?\C:\work\app", "Ubuntu"), "/mnt/c/work/app");
-        assert_eq!(win_to_wsl("/home/estevanatto/app", "Ubuntu"), "/home/estevanatto/app");
+        assert_eq!(to_wsl(r"C:\Users\felip\project", "Ubuntu"), "/mnt/c/Users/felip/project");
+        assert_eq!(to_wsl(r"\\wsl$\Ubuntu\home\estevanatto\projects\app", "Ubuntu"), "/home/estevanatto/projects/app");
+        assert_eq!(to_wsl(r"\\wsl.localhost\Ubuntu\home\estevanatto\app", "Ubuntu"), "/home/estevanatto/app");
+        assert_eq!(to_wsl(r"\\?\UNC\wsl$\Ubuntu\home\estevanatto\app", "Ubuntu"), "/home/estevanatto/app");
+        assert_eq!(to_wsl(r"\\?\C:\work\app", "Ubuntu"), "/mnt/c/work/app");
+        assert_eq!(to_wsl("/home/estevanatto/app", "Ubuntu"), "/home/estevanatto/app");
         assert_eq!(wsl_to_win("/home/estevanatto/projects/app", "Ubuntu"), r"\\wsl$\Ubuntu\home\estevanatto\projects\app");
         assert_eq!(map_cwd_for_backend(r"C:\work", &wsl), "/mnt/c/work");
         assert_eq!(display_path("/home/estevanatto/app", &wsl), r"\\wsl$\Ubuntu\home\estevanatto\app");
         assert_eq!(map_cwd_for_backend(r"C:\work", &CodexBackend::Native), r"C:\work");
         assert_eq!(display_path("/home/estevanatto/app", &CodexBackend::Native), "/home/estevanatto/app");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn decodes_utf16_wsl_listing() {
-        let wide: Vec<u16> = "Ubuntu\r\nUbuntu-24.04\r\n".encode_utf16().collect();
-        let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_le_bytes()).collect();
-        assert_eq!(decode_wsl_output(&bytes), "Ubuntu\r\nUbuntu-24.04\r\n");
-        assert_eq!(decode_wsl_output(b"Ubuntu\n"), "Ubuntu\n");
     }
 }

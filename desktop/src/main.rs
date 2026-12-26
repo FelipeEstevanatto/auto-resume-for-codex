@@ -556,7 +556,7 @@ async fn list_mcp(cwd: Option<String>) -> Result<Vec<auto_resume::codex::McpServ
 
 /// Registered Codex Desktop projects (`project/list`).
 #[tauri::command]
-async fn list_projects() -> Result<Vec<auto_resume::codex::Project>, String> {
+async fn list_projects() -> Result<Vec<service::ProjectOption>, String> {
     tauri::async_runtime::spawn_blocking(service::list_projects)
         .await
         .map_err(|e| format!("projects task failed: {e}"))?

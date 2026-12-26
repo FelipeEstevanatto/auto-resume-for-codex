@@ -250,7 +250,7 @@ impl Store {
             })
         });
         let state = ScheduleState::parse(&r.get::<_, String>(5)?).unwrap_or(ScheduleState::Unknown);
-        let backend = CodexBackend::parse(&r.get::<_, String>(16)?).unwrap_or(CodexBackend::Native);
+        let backend = CodexBackend::from_stored(&r.get::<_, String>(16)?);
         Ok(Schedule {
             id: r.get(0)?,
             backend,
@@ -351,8 +351,8 @@ impl Store {
             .map(serde_json::to_string)
             .transpose()?;
         tx.execute(
-            "UPDATE schedules SET new_session_json=?2 WHERE id=?1",
-            params![s.id, policy],
+            "UPDATE schedules SET new_session_json=?2, backend=?3 WHERE id=?1",
+            params![s.id, policy, s.backend.as_id()],
         )?;
         tx.execute("DELETE FROM attachments WHERE schedule_id=?1", [&s.id])?;
         self.insert_attachments(&s.id, attachments)?;
@@ -609,7 +609,7 @@ impl Store {
                 run_id,
                 schedule_id,
                 thread_id,
-                backend: CodexBackend::parse(&backend).unwrap_or(CodexBackend::Native),
+                backend: CodexBackend::from_stored(&backend),
                 target,
             });
         }
@@ -1119,6 +1119,13 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].backend, CodexBackend::Wsl("Ubuntu".into()));
         assert_eq!(got[0].backend.as_id(), "wsl:Ubuntu");
+        // An edit can move it to the other Codex.
+        s.backend = CodexBackend::Native;
+        assert!(store.save_pending(&s, &[]).unwrap());
+        assert_eq!(store.list().unwrap()[0].backend, CodexBackend::Native);
+        s.backend = CodexBackend::Wsl("Debian".into());
+        assert!(store.save_pending(&s, &[]).unwrap());
+        assert_eq!(store.list().unwrap()[0].backend, s.backend);
         // A row written without a backend (older version) reads as native.
         store
             .conn
