@@ -2012,14 +2012,15 @@ mod tests {
             name: id.into(),
             roots: roots.iter().map(|r| ProjectRoot { path: (*r).into() }).collect(),
         };
-        let projects = [project("a", &["/work/app"]), project("b", &["/work/lib", "/work/docs/"])];
+        let projects = [project("a", &["/work/app"]), project("b", &["/work/lib", "/work/docs/"]), project("c", &[r"C:\Work\Win"])];
         let id = |cwd| project_for_workspace(&projects, cwd).map(|p| p.id.as_str());
         assert_eq!(id("/work/app"), Some("a"));
         assert_eq!(id("/work/app/"), Some("a"));
         assert_eq!(id("/work/docs"), Some("b"));
         assert_eq!(id("/work/app/src"), None, "a subfolder is not the project");
         assert_eq!(id("/work/other"), None);
-        assert_eq!(id("/work/App"), if cfg!(windows) { Some("a") } else { None });
+        assert_eq!(id("/work/App"), None, "a Linux path keeps its case, in WSL too");
+        assert_eq!(id(r"c:\work\win"), if cfg!(windows) { Some("c") } else { None });
     }
 
     #[test]
